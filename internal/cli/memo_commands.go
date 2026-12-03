@@ -30,7 +30,7 @@ existing local rows are safely upserted.`,
 			if err := rt.validateFormat(); err != nil {
 				return err
 			}
-			client, _, err := rt.authenticatedClient()
+			client, err := rt.authenticatedClient()
 			if err != nil {
 				return err
 			}
@@ -105,7 +105,7 @@ use --html only when deliberately providing flomo-compatible HTML.`,
 			if err != nil {
 				return fmt.Errorf("invalid --created-at: %w", err)
 			}
-			client, _, err := rt.authenticatedClient()
+			client, err := rt.authenticatedClient()
 			if err != nil {
 				return err
 			}
@@ -165,7 +165,7 @@ attachments, creation time, source, and pin state are preserved automatically.`,
 				}
 				replacement = &value
 			}
-			client, _, err := rt.authenticatedClient()
+			client, err := rt.authenticatedClient()
 			if err != nil {
 				return err
 			}

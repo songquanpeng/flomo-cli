@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -17,58 +18,136 @@ import (
 
 func newLoginCommand(rt *runtime) *cobra.Command {
 	var account string
-	var passwordStdin bool
+	var passwordStdin, wechat, noOpen bool
 	cmd := &cobra.Command{
 		Use:   "login [account]",
-		Short: "Log in with a flomo email address or phone number",
+		Short: "Log in with a WeChat QR code or a flomo account",
 		Args:  cobra.MaximumNArgs(1),
-		Example: `  flomo login --account you@example.com
+		Example: `  flomo login
+  flomo login --wechat --no-open
+  flomo login --account you@example.com
   printf '%s' "$FLOMO_PASSWORD" | flomo login --account you@example.com --password-stdin`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := rt.validateFormat(); err != nil {
-				return err
-			}
+			accountSpecified := cmd.Flags().Changed("account") || len(args) == 1
 			if account == "" && len(args) == 1 {
 				account = args[0]
 			}
 			account = strings.TrimSpace(account)
-			if account == "" {
-				return errors.New("account is required; pass --account or a positional account")
+			if wechat && (accountSpecified || passwordStdin) || noOpen && accountSpecified {
+				return errors.New("choose WeChat QR login or account/password login")
 			}
-			password, err := readPassword(rt, passwordStdin)
-			if err != nil {
-				return err
+			if account == "" && (accountSpecified || passwordStdin) {
+				return errors.New("account is required for password login; pass --account or a positional account")
 			}
 			authStore, cfg, err := rt.authStore()
 			if err != nil {
 				return err
 			}
-			deviceID := uuid.NewString()
-			client := flomo.NewClient(cfg.APIBase, "", deviceID)
-			result, err := client.Login(commandContext(cmd), account, password)
-			if err != nil {
-				return fmt.Errorf("login failed: %w", err)
+			ctx := commandContext(cmd)
+			credentials := auth.Credentials{DeviceID: uuid.NewString(), Account: account}
+			client := flomo.NewClient(cfg.APIBase, "", credentials.DeviceID)
+			var nickname string
+			if account == "" {
+				session, err := rt.loginWithWeChat(ctx, client, noOpen)
+				if err != nil {
+					return err
+				}
+				credentials.AccessToken = session.AccessToken
+				credentials.RefreshToken = session.RefreshToken
+				credentials.AccessExpiresAt = session.AccessExpiresAt
+				credentials.APIBase = strings.TrimRight(cfg.APIBase, "/")
+				profile, err := flomo.NewClient(cfg.APIBase, session.AccessToken, credentials.DeviceID).Me(ctx)
+				if err != nil {
+					return fmt.Errorf("verify WeChat login: %w", err)
+				}
+				credentials.Account = profile.Email
+				if credentials.Account == "" {
+					credentials.Account = profile.Slug
+				}
+				nickname = profile.Nickname
+			} else {
+				password, err := readPassword(rt, passwordStdin)
+				if err != nil {
+					return err
+				}
+				result, err := client.Login(ctx, account, password)
+				if err != nil {
+					return fmt.Errorf("login failed: %w", err)
+				}
+				credentials.AccessToken = result.AccessToken
+				nickname = result.Nickname
 			}
-			credentials := auth.Credentials{AccessToken: result.AccessToken, DeviceID: deviceID, Account: account, LoggedInAt: time.Now()}
-			if err := authStore.Save(credentials); err != nil {
+			if err := authStore.Save(ctx, credentials); err != nil {
 				return err
 			}
 			output := map[string]any{
 				"logged_in":          true,
-				"account":            account,
-				"nickname":           result.Nickname,
+				"account":            credentials.Account,
+				"nickname":           nickname,
 				"suggested_commands": []string{"flomo sync --json"},
 			}
 			if rt.wantsJSON() {
 				return writeJSON(rt.out, output, true)
 			}
-			fmt.Fprintf(rt.out, "Logged in as %s. Run `flomo sync` to build the local index.\n", account)
+			name := credentials.Account
+			if name == "" {
+				name = nickname
+			}
+			if name != "" {
+				fmt.Fprintf(rt.out, "Logged in as %s. ", name)
+			} else {
+				fmt.Fprint(rt.out, "Logged in. ")
+			}
+			fmt.Fprintln(rt.out, "Run `flomo sync` to build the local index.")
 			return nil
 		},
 	}
 	cmd.Flags().StringVarP(&account, "account", "a", "", "flomo email address or phone number")
 	cmd.Flags().BoolVar(&passwordStdin, "password-stdin", false, "read password from standard input (recommended for agents/CI)")
+	cmd.Flags().BoolVar(&wechat, "wechat", false, "log in with a WeChat QR code (default)")
+	cmd.Flags().BoolVar(&noOpen, "no-open", false, "only print the QR image path")
 	return cmd
+}
+
+func sessionClient(apiBase string, store *auth.Store, initial auth.Credentials) (*flomo.Client, error) {
+	base := strings.TrimRight(apiBase, "/")
+	if initial.APIBase != "" && initial.APIBase != base {
+		return nil, errors.New("saved flomo session belongs to a different API base; run `flomo login` for this server")
+	}
+	if initial.RefreshToken == "" {
+		return flomo.NewClient(base, initial.AccessToken, initial.DeviceID), nil
+	}
+	refresher := flomo.NewClient(base, "", initial.DeviceID)
+	source := func(ctx context.Context) (string, error) {
+		current, err := store.Load()
+		if err != nil {
+			return "", err
+		}
+		if current.DeviceID != initial.DeviceID || current.APIBase != base {
+			return "", errors.New("flomo session changed; run the command again")
+		}
+		if current.AccessExpiresAt > time.Now().Add(30*time.Second).Unix() {
+			return current.AccessToken, nil
+		}
+		updated, err := store.Update(ctx, func(current auth.Credentials) (auth.Credentials, error) {
+			if current.DeviceID != initial.DeviceID || current.APIBase != base {
+				return current, errors.New("flomo session changed; run the command again")
+			}
+			if current.AccessExpiresAt > time.Now().Add(30*time.Second).Unix() {
+				return current, nil
+			}
+			session, err := refresher.RefreshSession(ctx, current.RefreshToken)
+			if err != nil {
+				return current, err
+			}
+			current.AccessToken = session.AccessToken
+			current.RefreshToken = session.RefreshToken
+			current.AccessExpiresAt = session.AccessExpiresAt
+			return current, nil
+		})
+		return updated.AccessToken, err
+	}
+	return flomo.NewClient(base, "", initial.DeviceID, flomo.WithTokenSource(source)), nil
 }
 
 func readPassword(rt *runtime, fromStdin bool) (string, error) {
@@ -108,7 +187,7 @@ func newLogoutCommand(rt *runtime) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := authStore.Delete(); err != nil {
+			if err := authStore.Delete(commandContext(cmd)); err != nil {
 				return err
 			}
 			if rt.wantsJSON() {
@@ -148,7 +227,7 @@ func newStatusCommand(rt *runtime) *cobra.Command {
 			}
 			suggestedCommands := []string{}
 			if authErr != nil {
-				suggestedCommands = append(suggestedCommands, "flomo login --account <email-or-phone>")
+				suggestedCommands = append(suggestedCommands, "flomo login")
 			} else if stats.Memos == 0 {
 				suggestedCommands = append(suggestedCommands, "flomo sync --json")
 			} else {
@@ -156,7 +235,10 @@ func newStatusCommand(rt *runtime) *cobra.Command {
 			}
 			result["suggested_commands"] = suggestedCommands
 			if authErr == nil && !offline {
-				client := flomo.NewClient(cfg.APIBase, credentials.AccessToken, credentials.DeviceID)
+				client, err := sessionClient(cfg.APIBase, authStore, credentials)
+				if err != nil {
+					return err
+				}
 				me, err := client.Me(commandContext(cmd))
 				if err != nil {
 					return fmt.Errorf("verify login: %w", err)

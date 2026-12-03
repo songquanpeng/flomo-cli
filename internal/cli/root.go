@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"time"
 
 	"github.com/songquanpeng/flomo-cli/internal/auth"
@@ -27,8 +28,10 @@ type runtime struct {
 }
 
 func Execute(version string) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
 	rt := &runtime{version: version, out: os.Stdout, errOut: os.Stderr, timezone: defaultTimezone()}
-	return newRootCommand(rt).Execute()
+	return newRootCommand(rt).ExecuteContext(ctx)
 }
 
 func newRootCommand(rt *runtime) *cobra.Command {
@@ -41,7 +44,7 @@ func newRootCommand(rt *runtime) *cobra.Command {
 
 Commands write stable JSON when --json is set, making the CLI suitable for agents and scripts.
 Search never contacts flomo; run "flomo sync" explicitly when fresh data is required.`,
-		Example: `  flomo login --account you@example.com
+		Example: `  flomo login
   flomo sync
   flomo add "今天的新想法" --tag 灵感
   flomo search "人工智能 写作" --tag 工作 --json
@@ -94,16 +97,16 @@ func (rt *runtime) authStore() (*auth.Store, config.Config, error) {
 	return auth.NewStore(cfg.AuthPath()), cfg, nil
 }
 
-func (rt *runtime) authenticatedClient() (*flomo.Client, auth.Credentials, error) {
+func (rt *runtime) authenticatedClient() (*flomo.Client, error) {
 	authStore, cfg, err := rt.authStore()
 	if err != nil {
-		return nil, auth.Credentials{}, err
+		return nil, err
 	}
 	credentials, err := authStore.Load()
 	if err != nil {
-		return nil, auth.Credentials{}, err
+		return nil, err
 	}
-	return flomo.NewClient(cfg.APIBase, credentials.AccessToken, credentials.DeviceID), credentials, nil
+	return sessionClient(cfg.APIBase, authStore, credentials)
 }
 
 func (rt *runtime) openStore() (*storage.Store, config.Config, error) {

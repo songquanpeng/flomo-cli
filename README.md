@@ -23,13 +23,15 @@ from the CLI, and `make install` / `make update` are convenience aliases for it.
 Then start using it:
 
 ```sh
-flomo login --account you@example.com
+flomo login
 flomo sync
 flomo search "人工智能 写作" --json
 flomo add "新的想法" --tag 灵感
 flomo edit <slug> --add-tag 已整理 --remove-tag 收件箱
 flomo attachments list <slug> --json
 ```
+
+`flomo login` displays a short-lived QR code in an interactive terminal. Scan it with WeChat and follow the confirmation prompt. If the terminal cannot display it, the CLI opens a temporary QR image. Use `--no-open` to get the image path only. For password login, use `flomo login --account you@example.com`. If flomo asks you to bind a WeChat account first, complete that step on the [flomo web login page](https://v.flomoapp.com/login/) and retry.
 
 Run `flomo --help`, `flomo <command> --help`, or `flomo agent-guide`; the CLI contains its complete operating guidance. Paginated text output prints the exact next command, while JSON includes a machine-readable `next.command`. Credentials are stored with mode `0600`, passwords are never saved, and `FLOMO_TOKEN` can provide an ephemeral token without writing it to disk.
 

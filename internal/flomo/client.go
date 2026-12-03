@@ -37,6 +37,7 @@ type Client struct {
 	baseURL     string
 	httpClient  *http.Client
 	accessToken string
+	tokenSource func(context.Context) (string, error)
 	deviceID    string
 	now         func() time.Time
 	sleep       func(context.Context, time.Duration) error
@@ -52,6 +53,10 @@ func WithHTTPClient(client *http.Client) Option {
 
 func WithClock(now func() time.Time) Option {
 	return func(c *Client) { c.now = now }
+}
+
+func WithTokenSource(source func(context.Context) (string, error)) Option {
+	return func(c *Client) { c.tokenSource = source }
 }
 
 func NewClient(baseURL, accessToken, deviceID string, options ...Option) *Client {
@@ -195,8 +200,15 @@ func (c *Client) call(ctx context.Context, method string, version int, path stri
 		return fmt.Errorf("create request: %w", err)
 	}
 	c.applyWebHeaders(req, body != nil)
-	if c.accessToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.accessToken)
+	token := c.accessToken
+	if c.tokenSource != nil {
+		token, err = c.tokenSource(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	var responseBody []byte
@@ -220,6 +232,9 @@ func (c *Client) call(ctx context.Context, method string, version int, path stri
 		break
 	}
 	if statusCode < 200 || statusCode >= 300 {
+		if version == 2 && (strings.HasPrefix(path, "/wechat_account/") || path == "/auth/refresh") {
+			return fmt.Errorf("flomo HTTP %d", statusCode)
+		}
 		return fmt.Errorf("flomo HTTP %d: %s", statusCode, responseSnippet(responseBody))
 	}
 	var envelope struct {
