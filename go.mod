@@ -3,7 +3,7 @@ module github.com/songquanpeng/flomo-cli
 go 1.23
 
 require (
-	github.com/andybalholm/brotli v1.1.1
+	github.com/andybalholm/brotli v1.2.7
 	github.com/gofrs/flock v0.12.1
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.17.11
